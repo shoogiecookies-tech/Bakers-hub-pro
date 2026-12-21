@@ -488,6 +488,9 @@ async function aiScheduleSuggestions(orders) {
   try { return JSON.parse(text); } catch { return []; }
 }
 async function aiOrderConfirmation(order, bakeryName) {
+  if (order.status === "Declined") {
+    return callAI([{ role: "user", content: `You are a warm, professional home baker writing a short, kind email declining a customer's order request.\nBakery: ${bakeryName}\nCustomer: ${order.customer}\nRequested: ${(order.items || []).map(li => li.item).filter(Boolean).join(", ")}\nRequested date: ${order.due}\nReason (use only if provided): ${order.decline_reason || "none given"}\nApologize briefly, don't over-explain, and invite them to reach out for another date. Return ONLY the email body, no subject line.` }]);
+  }
   const itemsList = (order.items || []).map(li => `- ${li.item}${li.quantity && li.quantity !== 1 ? ` (x${li.quantity})` : ""}${li.size ? `, ${li.size}` : ""}${li.flavor ? `, ${li.flavor}` : ""}`).join("\n");
   return callAI([{ role: "user", content: `You are a warm, professional home baker writing a customer order confirmation email.\nBakery: ${bakeryName}\nCustomer: ${order.customer}\nItems:\n${itemsList}\nDue: ${order.due}\nTotal: $${order.total}\nNotes: ${order.notes || "none"}\nWrite a friendly confirmation email. Return ONLY the email body, no subject line.` }]);
 }
@@ -1220,6 +1223,7 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
   const [declineModalOrder,  setDeclineModalOrder]  = useState(null);
   const [declineReasonInput, setDeclineReasonInput] = useState("");
   const [decisionSending,    setDecisionSending]    = useState(false);
+  const [decisionNotice,     setDecisionNotice]     = useState(null); // { order, kind: "accepted" | "declined" } — shown after Accept/Decline
   const [acceptModalOrder,   setAcceptModalOrder]   = useState(null);
   const [acceptPrices,       setAcceptPrices]       = useState([]);
   const [invoicePrintOrder, setInvoicePrintOrder] = useState(null);
@@ -1842,6 +1846,7 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
     }
     await notifyDecision(order.id, null);
     setDecisionSending(false);
+    setDecisionNotice({ order: updatedOrder, kind: "accepted" });
   };
 
   const declineOrder = async (id, reason) => {
@@ -1852,6 +1857,17 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
     setOrders(prev => prev.map(o => o.id === id ? { ...o, status: "Declined", decline_reason: reason || null } : o));
     await notifyDecision(id, reason);
     setDecisionSending(false);
+    const _was = orders.find(o => o.id === id);
+    if (_was) setDecisionNotice({ order: { ..._was, status: "Declined", decline_reason: reason || null }, kind: "declined" });
+  };
+
+  // Manual confirmation tracking: BakeFlo never emails the customer itself, so the baker marks it once she has.
+  // Needs orders.confirmation_sent_at (timestamptz, nullable).
+  const markConfirmationSent = async (id, sent) => {
+    const ts = sent ? new Date().toISOString() : null;
+    const { error } = await supabase.from("orders").update({ confirmation_sent_at: ts }).eq("id", id);
+    if (error) { alert("Could not update confirmation status: " + error.message); return; }
+    setOrders(prev => prev.map(o => o.id === id ? { ...o, confirmation_sent_at: ts } : o));
   };
 
   const saveEditOrder = async () => {
@@ -3368,12 +3384,32 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
         {/* ══════════ ORDERS ══════════ */}
         {tab === "Orders" && (
           <div className="flex flex-col gap-4">
+            {decisionNotice && (
+              <div className="fixed inset-0 bg-black/50 z-[110] flex items-center justify-center p-4">
+                <div className="bg-card rounded-2xl p-5 w-full max-w-[420px] shadow-2xl flex flex-col gap-3">
+                  <div className="font-display font-bold text-base text-foreground">
+                    {decisionNotice.kind === "accepted" ? "Order accepted" : "Order declined"} — customer hasn't been notified yet
+                  </div>
+                  <div className="text-sm text-foreground/70 leading-relaxed">
+                    {decisionNotice.order.customer} has not been emailed. The Email button only writes a draft for you to copy and send yourself — it does not send anything.
+                  </div>
+                  <div className="flex gap-2 pt-1">
+                    <button onClick={() => { const o = decisionNotice.order; setDecisionNotice(null); genEmail(o); }} className={`${tw.btn} flex-1`}>
+                      {decisionNotice.kind === "accepted" ? "Write confirmation" : "Write decline email"}
+                    </button>
+                    <button onClick={() => setDecisionNotice(null)} className={`${tw.btnSec} bg-background text-foreground border-border`}>Not now</button>
+                  </div>
+                  <div className="text-xs text-foreground/50">The order card keeps a “Confirmation not sent” badge until you mark it sent.</div>
+                </div>
+              </div>
+            )}
+
             {emailModal && (
               <div className="fixed inset-0 bg-black/50 z-[100] flex items-end justify-center">
                 <div className="bg-card rounded-t-2xl p-5 w-full max-w-[720px] max-h-[85vh] flex flex-col shadow-2xl">
                   <div className="flex justify-between items-center mb-3">
                     <div>
-                      <div className="font-display font-bold text-base text-foreground">✉️ Order Confirmation</div>
+                      <div className="font-display font-bold text-base text-foreground">{emailModal.status === "Declined" ? "✉️ Decline Email" : "✉️ Order Confirmation"}</div>
                       <div className="text-xs text-foreground/50 mt-0.5">For {emailModal.customer} · {orderItemsSummary(emailModal)}</div>
                     </div>
                     <button onClick={() => setEmailModal(null)} className="bg-background rounded-full w-8 h-8 shrink-0 text-foreground/60 hover:text-foreground">✕</button>
@@ -3386,12 +3422,15 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
                     : <>
                       <div className="mb-2">
                         <label className={tw.eyebrow}>Subject line</label>
-                        <div className={`${tw.input} text-foreground/70 bg-background`}>Order Confirmed! {orderItemsSummary(emailModal)} — {emailModal.due}</div>
+                        <div className={`${tw.input} text-foreground/70 bg-background`}>{emailModal.status === "Declined" ? `About your order request — ${emailModal.due}` : `Order Confirmed! ${orderItemsSummary(emailModal)} — ${emailModal.due}`}</div>
                       </div>
                       <label className={tw.eyebrow}>Email body</label>
                       <textarea placeholder="Add your message to get started…" value={emailBody} onChange={e => setEmailBody(e.target.value)} className={`${tw.input} !flex-1 resize-none text-sm leading-relaxed min-h-[220px]`} />
                       <div className="flex gap-2 mt-3">
                         <button onClick={copyEmail} className={`${tw.btn} flex-1`}>{emailCopied ? "✓ Copied!" : "📋 Copy Email"}</button>
+                        {emailModal.source === "link" && emailModal.status !== "Pending" && !(orders.find(x => x.id === emailModal.id) || emailModal).confirmation_sent_at && (
+                          <button onClick={async () => { await markConfirmationSent(emailModal.id, true); setEmailModal(null); }} className={`${tw.btnSec} bg-background text-accent border-accent`}>✓ I sent it</button>
+                        )}
                         <button onClick={() => genEmail(emailModal)} className={`${tw.btnSec} bg-background text-accent border-accent`}>↺ Regenerate</button>
                         <button onClick={() => setEmailModal(null)} className={`${tw.btnSec} bg-background text-accent border-accent`}>Close</button>
                       </div>
@@ -3703,6 +3742,19 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
                         <div className="font-mono font-bold text-lg text-foreground">${o.total}</div>
                         <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full inline-block mt-1" style={{ background: STATUS_COLORS[o.status] + "22", color: STATUS_COLORS[o.status] }}>{o.status}</span>
                         <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full inline-block mt-1 ml-1 border" style={{ background: "transparent", borderColor: PAYMENT_STATUS_COLORS[_pay.status], color: PAYMENT_STATUS_COLORS[_pay.status] }}>{_pay.status}</span>
+                        {o.source === "link" && !_pendingLink && o.status !== "Delivered" && (
+                          <div className="mt-1.5 flex items-center justify-end gap-1.5">
+                            {o.confirmation_sent_at
+                              ? <>
+                                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full" style={{ background: "#5a7a5c22", color: "#5a7a5c" }}>Confirmed ✓</span>
+                                  <button onClick={() => markConfirmationSent(o.id, false)} className="text-[10px] text-foreground/40 hover:text-foreground underline">undo</button>
+                                </>
+                              : <>
+                                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full" style={{ background: "#b87d3a22", color: "#b87d3a" }}>Confirmation not sent</span>
+                                  <button onClick={() => markConfirmationSent(o.id, true)} className="text-[10px] font-bold text-accent hover:underline">Mark sent</button>
+                                </>}
+                          </div>
+                        )}
                       </div>
                     </div>
 
