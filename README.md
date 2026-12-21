@@ -60,3 +60,5 @@ You can add a custom domain like `bakershubpro.com` for ~$12/year from Namecheap
 ### Questions?
 The app is built with React and hosted on Vercel's free tier.
 Free tier includes: unlimited deployments, 100GB bandwidth/month, HTTPS included.
+
+Last checked: Dec 20, 2026
