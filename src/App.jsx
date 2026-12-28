@@ -1786,19 +1786,6 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
   // Accept/Decline — for Pending, link-submitted orders only. Accept generates
   // production tasks (link orders don't get them at submission time) and moves
   // the order into the normal pipeline; Decline is a terminal state, record kept.
-  const notifyDecision = async (orderId, reason) => {
-    try {
-      const { data: { session: notifySession } } = await supabase.auth.getSession();
-      await fetch("/api/notify-order-decision", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${notifySession.access_token}` },
-        body: JSON.stringify({ orderId, reason: reason || null }),
-      });
-    } catch (e) {
-      console.error("notify-order-decision request failed:", e.message);
-    }
-  };
-
   const openAcceptModal = (order) => {
     const prices = order.items.map(li => {
       if (li.price != null) return String(li.price);
@@ -1844,7 +1831,6 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
       const { data: taskData } = await supabase.from("schedule").insert([{ user_id: uid, ...t, order_id: order.id }]).select().single();
       if (taskData) setSchedule(prev => [...prev, { ...taskData, auto: true, aiSuggested: false }]);
     }
-    await notifyDecision(order.id, null);
     setDecisionSending(false);
     setDecisionNotice({ order: updatedOrder, kind: "accepted" });
   };
@@ -1855,7 +1841,6 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
     const { error } = await supabase.from("orders").update({ status: "Declined", decline_reason: reason || null }).eq("id", id);
     if (error) { alert("Order could not be declined: " + error.message); setDecisionSending(false); return; }
     setOrders(prev => prev.map(o => o.id === id ? { ...o, status: "Declined", decline_reason: reason || null } : o));
-    await notifyDecision(id, reason);
     setDecisionSending(false);
     const _was = orders.find(o => o.id === id);
     if (_was) setDecisionNotice({ order: { ..._was, status: "Declined", decline_reason: reason || null }, kind: "declined" });
@@ -3457,7 +3442,7 @@ function AppInner({ session, onSignOut, initialTab = "Dashboard" }) {
                     placeholder="e.g. Fully booked that week — let them know if you'd like"
                     className={`${tw.input} resize-none text-sm min-h-[90px]`}
                   />
-                  <div className="text-xs text-foreground/40 mt-1.5">If provided, this is included in the email letting {declineModalOrder.customer} know. Leave blank to decline without a reason.</div>
+                  <div className="text-xs text-foreground/40 mt-1.5">If provided, it's saved with the order and used in the decline email draft. Leave blank to decline without a reason.</div>
                   <div className="flex gap-2 mt-3">
                     <button
                       onClick={async () => { const o = declineModalOrder; const r = declineReasonInput; setDeclineModalOrder(null); await declineOrder(o.id, r.trim()); }}
